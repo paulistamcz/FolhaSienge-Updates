@@ -102,6 +102,8 @@ public partial class Form1 : Form
         cmbGuiasTipo.Items.Add("FGTS");
         cmbGuiasTipo.Items.Add("eCONSIGNADO");
         cmbGuiasTipo.Items.Add("GRRF");
+        cmbGuiasTipo.Items.Add("PENSAO");
+        cmbGuiasTipo.Items.Add("13 ADIANTAMENTO");
         cmbGuiasTipo.SelectedIndex = 0;
 
         cmbGuiasModo.Items.Clear();
@@ -122,6 +124,8 @@ public partial class Form1 : Form
         cmbFolhaTipo.Items.Add("Folha Quinzena");
         cmbFolhaTipo.Items.Add("Férias");
         cmbFolhaTipo.Items.Add("Rescisões");
+        cmbFolhaTipo.Items.Add("13º Adiantamento");
+        cmbFolhaTipo.Items.Add("13º Integral");
         cmbFolhaTipo.SelectedIndex = 0;
 
         cmbFolhaModo.Items.Clear();
@@ -797,7 +801,7 @@ public partial class Form1 : Form
     private void cmbFolhaTipo_SelectedIndexChanged(object sender, EventArgs e)
     {
         // Período próprio da tela da Folha: só vale para Férias/Rescisões.
-        bool comPeriodo = cmbFolhaTipo.SelectedIndex >= 2;
+        bool comPeriodo = cmbFolhaTipo.SelectedIndex == 2 || cmbFolhaTipo.SelectedIndex == 3;
         mtbFolhaIni.Enabled = comPeriodo;
         mtbFolhaFim.Enabled = comPeriodo;
         PreencherCentrosFolha();
@@ -1333,6 +1337,8 @@ public partial class Form1 : Form
             0 => 1,
             1 => 1,
             2 => 3,
+            4 => 13,
+            5 => 14,
             _ => 4,
         };
         int tipoProcess = tipo == 1 ? 41 : 11;
@@ -1340,6 +1346,9 @@ public partial class Form1 : Form
         var vVerba = VerbaFinanceira.PorCodigo(codigoVerba);
         string credorCod = string.IsNullOrWhiteSpace(vVerba.CredorCodigo) ? "1" : vVerba.CredorCodigo;
         string credorNome = vVerba.Credor;
+        // 13º Adiantamento: usa a verba 4 (13º/rescisão), mas o nome deve ser o tipo.
+        if (tipo == 4) credorNome = "13 ADIANTAMENTO";
+        else if (tipo == 5) credorNome = "13 INTEGRAL";
         string verba = codigoVerba.ToString();
 
         // Documento (K): o digitado, ou base automática RRRRVVVCCCDDMMAA
@@ -1372,7 +1381,7 @@ public partial class Form1 : Form
         }
         // Sufixo final do campo L: "FUNÇÃO MM/AA" (ex.: ADIANTAMENTO 09/26).
         // Férias/Rescisões usam o mês final do período; folha usa a competência.
-        string funcaoFolha = tipo switch { 0 => "MENSAL", 1 => "ADIANTAMENTO", 2 => "FERIAS", _ => "RESCISAO" };
+        string funcaoFolha = tipo switch { 0 => "MENSAL", 1 => "ADIANTAMENTO", 2 => "FERIAS", 3 => "RESCISAO", 4 => "13 ADIANTAMENTO", _ => "13 INTEGRAL" };
         string compSufixo;
         if (tipo == 2 || tipo == 3)
             compSufixo = fim.ToString("MM/yyyy", CultureInfo.InvariantCulture);
@@ -1383,7 +1392,7 @@ public partial class Form1 : Form
             compSufixo = "";
         string sufixoObs = $"{funcaoFolha} {compSufixo}".Trim();
         // Modelo compacto da coluna L: "REF. A {FOLHA MENSAL|FOLHA ADIANTAMENTO|FERIAS|RESCISAO} {MM/AAAA} - ...".
-        string descRef = tipo switch { 0 => "FOLHA MENSAL", 1 => "FOLHA ADIANTAMENTO", 2 => "FERIAS", _ => "RESCISAO" };
+        string descRef = tipo switch { 0 => "FOLHA MENSAL", 1 => "FOLHA ADIANTAMENTO", 2 => "FERIAS", 3 => "RESCISAO", 4 => "13 ADIANTAMENTO", _ => "13 INTEGRAL" };
         // Texto (L) digitado vai no fim da obs, exceto quando é o padrão automático da verba.
         string obsPadrao = (cmbVerba.SelectedItem as VerbaFinanceira)?.Descricao ?? "";
         string extraObs = (obs != "" && obs != obsPadrao) ? obs : "";
@@ -1575,9 +1584,13 @@ public partial class Form1 : Form
             }
             else if (analitico)
             {
-                var linhas0 = FiltrarPorCentro(
-                    svc.ListarFolhaAnalitica(_conn, comp, tipoProcess),
-                    x => x.Centro, centrosFiltro);
+                List<(int Centro, string NomeEmpregado, int Empregado, decimal Valor)> analiticosFolha;
+                if (tipo == 4 || tipo == 5)
+                    analiticosFolha = svc.GuiaAnaliticoPorTipoProcesso(_conn, comp, tipo == 5 ? 52 : 51);
+                else
+                    analiticosFolha = svc.ListarFolhaAnalitica(_conn, comp, tipoProcess)
+                        .Select(x => (x.Centro, x.NomeEmpregado, x.Empregado, x.Liquido)).ToList();
+                var linhas0 = FiltrarPorCentro(analiticosFolha, x => x.Centro, centrosFiltro);
                 if (linhas0.Count == 0)
                 {
                     MessageBox.Show("Nenhum empregado com líquido nesta competência.", "Aviso",
@@ -1587,15 +1600,15 @@ public partial class Form1 : Form
                 if (!PedirMapaCentros(linhas0.Select(x => x.Centro))) return;
                 // Grade única: seleção + G/H/I/J por funcionário (pré-preenchidos).
                 var grade = MontarGradeApropriacao(linhas0.Select((x, i) =>
-                    (Indice: i, Desc: $"{x.Empregado} - {x.NomeEmpregado}", x.Centro, x.Liquido)));
+                    (Indice: i, Desc: $"{x.Empregado} - {x.NomeEmpregado}", x.Centro, x.Valor)));
                 var sel = ExibirGradeApropriacao(grade, $"Apropriação - {cmbFolhaTipo.SelectedItem}");
                 if (sel == null) return;
                 var ap = sel.Select(r => (G: r.G, H: r.H, I: r.I, J: r.J)).ToList();
                 var linhas = sel.Select(r => linhas0[r.Indice]).ToList();
                 _csvGeradoFolha = DbService.GerarCsvAnalitico(
-                    linhas.Select(x => (x.Centro, x.NomeEmpregado, x.Empregado, x.Liquido)).ToList(),
+                    linhas.Select(x => (x.Centro, x.NomeEmpregado, x.Empregado, x.Valor)).ToList(),
                     venc, verba, credorCod, credorNome, doc, credorNome, obra, unidade, itemOrc, departamento, sufixoObs, chkDocSeq.Checked, ap, descRef: descRef, compRef: compSufixo, extra: extraObs);
-                decimal total = linhas.Sum(x => x.Liquido);
+                decimal total = linhas.Sum(x => x.Valor);
                 lblTotalFolha.Text = $"Total: R$ {total.ToString("N2", CultureInfo.GetCultureInfo("pt-BR"))}";
 
                 var dt = new DataTable();
@@ -1604,7 +1617,7 @@ public partial class Form1 : Form
                 dt.Columns.Add("Nome", typeof(string));
                 dt.Columns.Add("Liquido", typeof(decimal));
                 foreach (var l in linhas)
-                    dt.Rows.Add(l.Centro.ToString("D4"), l.Empregado, l.NomeEmpregado, l.Liquido);
+                    dt.Rows.Add(l.Centro.ToString("D4"), l.Empregado, l.NomeEmpregado, l.Valor);
                 dgvFolha.DataSource = dt;
                 dgvFolha.Columns["Centro"].Width = 70;
                 dgvFolha.Columns["Empregado"].Width = 80;
@@ -1623,6 +1636,8 @@ public partial class Form1 : Form
                 }
                 else if (tipo == 3)
                     analiticas = svc.ListarRescisaoAnalitica(_conn, ini, fim);
+                else if (tipo == 4 || tipo == 5)
+                    analiticas = svc.GuiaAnaliticoPorTipoProcesso(_conn, comp, tipo == 5 ? 52 : 51);
                 else
                     analiticas = svc.ListarFolhaAnalitica(_conn, comp, tipoProcess)
                         .Select(x => (x.Centro, x.NomeEmpregado, x.Empregado, x.Liquido))
@@ -1783,6 +1798,8 @@ public partial class Form1 : Form
                 "IRRF" => "10",
                 "GRRF" => "59",
                 "ECONSIGNADO" => "21",
+                "PENSAO" => "1",
+                "13 ADIANTAMENTO" => "1",
                 _ => descricao, // outros: mantém até confirmar o código
             };
             string codCredor, nomeCredor;
@@ -1792,6 +1809,8 @@ public partial class Form1 : Form
                 case "IRRF": codCredor = "298"; nomeCredor = "MINISTERIO DA FAZENDA"; break;
                 case "FGTS": codCredor = "37"; nomeCredor = "CAIXA ECONOMICA FEDERAL"; break;
                 case "ECONSIGNADO": codCredor = "37"; nomeCredor = "CAIXA ECONOMICA FEDERAL"; break;
+                case "PENSAO": codCredor = "1"; nomeCredor = "PENSAO ALIMENTICIA"; break;
+                case "13 ADIANTAMENTO": codCredor = "1"; nomeCredor = "13 ADIANTAMENTO"; break;
                 default: codCredor = "37"; nomeCredor = "GRRF"; break;
             }
             if (string.IsNullOrWhiteSpace(codCredor)) codCredor = "1";
@@ -1803,6 +1822,8 @@ public partial class Form1 : Form
                 "FGTS" => 58,
                 "IRRF" => 10,
                 "ECONSIGNADO" => 21,
+                "PENSAO" => 1,
+                "13 ADIANTAMENTO" => 1,
                 _ => 59, // GRRF
             };
             // Documento (K): o digitado, ou base automática RRRRVVVCCCDDMMAA.
@@ -1831,6 +1852,12 @@ public partial class Form1 : Form
                         break;
                     case "ECONSIGNADO":
                         analiticoLinhas = FiltrarPorCentro(svc.GuiaAnaliticoEmprestimos(_conn, comp, 49, 50), x => x.Centro, centrosFiltro);
+                        break;
+                    case "PENSAO":
+                        analiticoLinhas = FiltrarPorCentro(svc.GuiaAnaliticoPorEvento(_conn, comp, 900), x => x.Centro, centrosFiltro);
+                        break;
+                    case "13 ADIANTAMENTO":
+                        analiticoLinhas = FiltrarPorCentro(svc.GuiaAnaliticoPorTipoProcesso(_conn, comp, 51), x => x.Centro, centrosFiltro);
                         break;
                     case "GRRF":
                         analiticoLinhas = FiltrarPorCentro(
@@ -1911,6 +1938,8 @@ public partial class Form1 : Form
                         "INSS" => svc.GuiaAnaliticoPorClasse(_conn, comp, 12),
                         "IRRF" => svc.GuiaIrrfAnalitico(_conn, comp),
                         "FGTS" => svc.GuiaAnaliticoPorClasse(_conn, comp, 14),
+                        "PENSAO" => svc.GuiaAnaliticoPorEvento(_conn, comp, 900),
+                        "13 ADIANTAMENTO" => svc.GuiaAnaliticoPorTipoProcesso(_conn, comp, 51),
                         _ => svc.GuiaAnaliticoEmprestimos(_conn, comp, 49, 50),
                     };
                     var agrupado = analiticoTodos

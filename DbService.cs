@@ -1256,6 +1256,74 @@ public class DbService
     }
 
     /// <summary>
+    /// Guia por funcionário (analítico) somando eventos específicos do fomovto
+    /// (ex.: 900 = Pensão Alimentícia mensal), prov_desc D, tipo 11, na competência.
+    /// Retorna (Centro, NomeEmpregado, Empregado, Valor).
+    /// </summary>
+    public List<(int Centro, string NomeEmpregado, int Empregado, decimal Valor)>
+        GuiaAnaliticoPorEvento(OdbcConnection conn, string comp, params int[] eventos)
+    {
+        var sql = CompetenciaParaSql(comp);
+        var lista = new List<(int, string, int, decimal)>();
+        string filtro = string.Join(",", eventos);
+        using var cmd = new OdbcCommand(
+            "SELECT e.i_ccustos, TRIM(e.nome), m.i_empregados, ROUND(SUM(m.valor_cal),2) " +
+            "FROM bethadba.fomovto m " +
+            "LEFT JOIN bethadba.foempregados e ON m.codi_emp = e.codi_emp AND m.i_empregados = e.i_empregados " +
+            "WHERE m.codi_emp = " + DbService.Empresa + " AND m.data >= ? AND m.data < DATEADD(month,1,?) " +
+            "AND m.tipo_proces = 11 AND m.prov_desc = 'D' AND m.i_eventos IN (" + filtro + ") " +
+            "GROUP BY e.i_ccustos, e.nome, m.i_empregados " +
+            "ORDER BY e.i_ccustos, e.nome", conn);
+        cmd.Parameters.AddWithValue("ini", sql);
+        cmd.Parameters.AddWithValue("fim", sql);
+        using var rd = cmd.ExecuteReader();
+        while (rd.Read())
+        {
+            int cc = rd.IsDBNull(0) ? 0 : Convert.ToInt32(rd[0]);
+            string nome = rd.IsDBNull(1) ? "" : Convert.ToString(rd[1])!;
+            int emp = rd.IsDBNull(2) ? 0 : Convert.ToInt32(rd[2]);
+            decimal val = rd.IsDBNull(3) ? 0m : Convert.ToDecimal(rd[3]);
+            if (val != 0) lista.Add((cc, nome, emp, val));
+        }
+        return lista;
+    }
+
+    /// <summary>
+    /// Guia por funcionário (analítico) somando um tipo de processo do fomovto
+    /// (ex.: 51 = 13º Adiantamento), líquido P − D, na competência.
+    /// Retorna (Centro, NomeEmpregado, Empregado, Valor).
+    /// </summary>
+    public List<(int Centro, string NomeEmpregado, int Empregado, decimal Valor)>
+        GuiaAnaliticoPorTipoProcesso(OdbcConnection conn, string comp, int tipo)
+    {
+        var sql = CompetenciaParaSql(comp);
+        var lista = new List<(int, string, int, decimal)>();
+        using var cmd = new OdbcCommand(
+            "SELECT e.i_ccustos, TRIM(e.nome), m.i_empregados, " +
+            "ROUND(SUM(CASE WHEN m.prov_desc = 'P' THEN m.valor_cal WHEN m.prov_desc = 'D' THEN -m.valor_cal ELSE 0 END),2) " +
+            "FROM bethadba.fomovto m " +
+            "JOIN bethadba.foeventos ev ON m.codi_emp = ev.codi_emp AND m.i_eventos = ev.i_eventos " +
+            "LEFT JOIN bethadba.foempregados e ON m.codi_emp = e.codi_emp AND m.i_empregados = e.i_empregados " +
+            "WHERE m.codi_emp = " + DbService.Empresa + " AND m.data >= ? AND m.data < DATEADD(month,1,?) " +
+            "AND m.tipo_proces = ? AND ev.COMPOE_LIQUIDO = 1 " +
+            "GROUP BY e.i_ccustos, e.nome, m.i_empregados " +
+            "ORDER BY e.i_ccustos, e.nome", conn);
+        cmd.Parameters.AddWithValue("ini", sql);
+        cmd.Parameters.AddWithValue("fim", sql);
+        cmd.Parameters.AddWithValue("tipo", tipo);
+        using var rd = cmd.ExecuteReader();
+        while (rd.Read())
+        {
+            int cc = rd.IsDBNull(0) ? 0 : Convert.ToInt32(rd[0]);
+            string nome = rd.IsDBNull(1) ? "" : Convert.ToString(rd[1])!;
+            int emp = rd.IsDBNull(2) ? 0 : Convert.ToInt32(rd[2]);
+            decimal val = rd.IsDBNull(3) ? 0m : Convert.ToDecimal(rd[3]);
+            if (val != 0) lista.Add((cc, nome, emp, val));
+        }
+        return lista;
+    }
+
+    /// <summary>
     /// Guia de IRRF por funcionário a partir do cálculo oficial do Domínio
     /// (FOCALCIRRF_EMPREGADOS, periodo_inicio = competência): é o mesmo valor
     /// que o Domínio mostra no cálculo da guia (focalcirrf) por empregado.
@@ -1505,6 +1573,47 @@ public class DbService
         }
     }
 
+    /// <summary>Plano financeiro da folha/13º conforme centro ADM e tipo (integral x adiantamento).</summary>
+    public static string PlanoFolha(bool adm, bool adiantamento) =>
+        adm
+            ? (adiantamento ? "2.02.01.06" : "2.02.01.02")
+            : (adiantamento ? "2.01.02.02" : "2.01.02.01");
+
+    /// <summary>Centro ADM: apenas o centro 1 cujo nome é administração
+    /// (emp1 = ADMINISTRACAO, emp4 = ENGEMATLOC ADMINISTRACAO). Exclui 9/165/13/49.</summary>
+    public static bool CentroEhAdm(int centro, string? nomeCentro)
+    {
+        if (centro != 1) return false;
+        var n = (nomeCentro ?? "").ToUpperInvariant();
+        return n.Contains("ADMINISTRA");
+    }
+
+    /// <summary>
+    /// Plano de uma conta de folha. Integral (salário e 13º integral) x Adiantamento
+    /// (férias, rescisão, adto salário, adto 13º). Retorna "" quando não é conta de
+    /// folha (INSS/FGTS/IRRF/etc.), para usar o plano fixo de MapearClasseVerba.
+    /// </summary>
+    public static string PlanoFolhaContabil(int classe, string nomeEvento, bool adm)
+    {
+        string n = (nomeEvento ?? "").ToUpperInvariant();
+        switch (classe)
+        {
+            case 1: return PlanoFolha(adm, false);                          // salário (integral)
+            case 2: case 3: case 20: case 21: case 22: case 24:
+                // proventos de salário: integral, salvo se for adiantamento
+                return PlanoFolha(adm, n.Contains("ADIANT") || n.Contains("ADTO"));
+            case 5: case 6: case 8: case 11: return PlanoFolha(adm, true);  // férias
+            case 25: return PlanoFolha(adm, true);                          // desconto adiantamento
+            case 4: case 7: case 9:
+                {
+                    bool adiant = n.Contains("ADIANT") || n.Contains("ADTO")
+                               || n.Contains("RESCIS") || n.Contains("AVISO") || n.Contains("FERIAS");
+                    return PlanoFolha(adm, adiant);                         // 13º / aviso / rescisão
+                }
+            default: return "";                                             // demais contas
+        }
+    }
+
     /// <summary>
     /// Resumo contábil por centro de custo, agrupado em PROVENTOS / DESCONTOS / ENCARGOS.
     /// </summary>
@@ -1672,10 +1781,11 @@ public class DbService
                 int cc = rd.IsDBNull(0) ? 0 : Convert.ToInt32(rd[0]);
                 if (!dic.ContainsKey(cc)) continue;
                 decimal liq = rd.IsDBNull(1) ? 0m : Convert.ToDecimal(rd[1]);
-                var conta = dic[cc].Contas.FirstOrDefault(a => a.CodigoVerba == 1 && a.Plano == "2.02.01.02");
+                var planoLiq = PlanoFolha(CentroEhAdm(cc, dic[cc].CentroNome), false);
+                var conta = dic[cc].Contas.FirstOrDefault(a => a.CodigoVerba == 1 && a.Plano == planoLiq);
                 if (conta == null)
                 {
-                    conta = new RazaoConta { CodigoVerba = 1, Plano = "2.02.01.02", Descricao = "SALARIO CONTRATUAL / LIQUIDO" };
+                    conta = new RazaoConta { CodigoVerba = 1, Plano = planoLiq, Descricao = "SALARIO CONTRATUAL / LIQUIDO" };
                     dic[cc].Contas.Add(conta);
                 }
                 conta.Debito += liq;
@@ -1707,6 +1817,8 @@ public class DbService
                 if (val == 0) continue;
 
                 var (codVerba, plano) = MapearClasseVerba(classe);
+                string planoFolha = PlanoFolhaContabil(classe, nome, CentroEhAdm(cc, dic[cc].CentroNome));
+                if (planoFolha != "") plano = planoFolha;
                 var verba = VerbaFinanceira.PorCodigo(codVerba == 0 ? 1 : codVerba);
                 var conta = dic[cc].Contas.FirstOrDefault(a => a.CodigoVerba == codVerba && a.Plano == plano);
                 if (conta == null)
